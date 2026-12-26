@@ -1,20 +1,19 @@
-#![allow(non_snake_case)]
-
+use flo_canvas::{Color, GraphicsContext, GraphicsPrimitives};
+use flo_draw::{create_drawing_window, with_2d_graphics};
 use itertools::iproduct;
-use rand::{seq::SliceRandom, Rng};
-#[allow(unused_imports)]
-use std::{collections::HashMap, collections::HashSet, hash::Hash, ops::Range};
-
-use flo_canvas::*;
-use flo_draw::*;
+use rand::{seq::index, RngExt};
+use std::collections::HashMap;
 
 const WIDTH: u16 = 2560;
 const HEIGHT: u16 = 1440;
 const TIME_SCALE: f32 = 1.0;
 const VELOCITY: f32 = 0.7;
-const ITERATION_DISTANCE: u16 = 3500;
+// Interactions are compared using squared distances.
+const INTERACTION_DISTANCE_SQUARED: f32 = 3500.0;
+const PARTICLE_COUNT: u16 = 4400;
+const COLOR_COUNT: u16 = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct ParticleInfo {
     id: u16,
     color: u16,
@@ -26,198 +25,114 @@ struct ParticleInfo {
 
 fn get_colors() -> HashMap<u16, (f32, f32, f32)> {
     HashMap::from([
-        (1, (0.0, 0.0, 1.0)), // red
-        (2, (1.0, 0.0, 0.0)), // green
-        (3, (0.0, 1.0, 0.0)), // blue
-        (4, (1.0, 0.7, 0.0)), // yellow
+        (1, (0.0, 0.0, 1.0)),
+        (2, (1.0, 0.0, 0.0)),
+        (3, (0.0, 1.0, 0.0)),
+        (4, (1.0, 0.7, 0.0)),
     ])
 }
 
 fn generate_random_rule(color_count: u16, rule_range: (f32, f32)) -> HashMap<(u16, u16), f32> {
-    let mut rules = HashMap::new();
-    let colour_pairs = iproduct!(1..color_count + 1, 1..color_count + 1);
-    for pair in colour_pairs {
-        rules.insert(
-            pair,
-            rand::thread_rng().gen_range(rule_range.0..rule_range.1 + 1.0),
-        );
-    }
-    rules
-}
-#[test]
-fn test_generate_random_rule() {
-    fn keys_match<T: Eq + Hash, U, V>(map1: &HashMap<T, U>, map2: &HashMap<T, V>) -> bool {
-        map1.len() == map2.len() && map1.keys().all(|k| map2.contains_key(k))
-    }
-
-    let expected: HashMap<(u16, u16), f32> = HashMap::from([
-        ((2, 1), 0.0),
-        ((2, 2), 0.0),
-        ((1, 1), 0.0),
-        ((1, 2), 0.0), // values are discarded
-    ]);
-    let actual: HashMap<(u16, u16), f32> = generate_random_rule(2, (-1.0, 1.0));
-
-    assert_eq!(keys_match(&&actual, &expected), true);
-    let range: Range<f32> = -1.0..2.0;
-    for value in actual.values() {
-        assert!(range.contains(&value));
-    }
+    assert!(rule_range.0 < rule_range.1, "rule range must be increasing");
+    let mut rng = rand::rng();
+    iproduct!(1..=color_count, 1..=color_count)
+        .map(|pair| (pair, rng.random_range(rule_range.0..rule_range.1)))
+        .collect()
 }
 
-fn apply_rules(
-    rules: &HashMap<(u16, u16), f32>,
-    particles_sub_list: Vec<ParticleInfo>,
-    all_particles: &Vec<ParticleInfo>,
-) -> Vec<ParticleInfo> {
-    let mut result: Vec<ParticleInfo> = Vec::new();
+fn apply_rules(rules: &HashMap<(u16, u16), f32>, particles: &[ParticleInfo]) -> Vec<ParticleInfo> {
+    particles
+        .iter()
+        .map(|particle| {
+            let mut fx = 0.0;
+            let mut fy = 0.0;
 
-    for particle1 in particles_sub_list {
-        let mut fx: f32 = 0.0;
-        let mut fy: f32 = 0.0;
-
-        for particle2 in all_particles {
-            if particle1.id != particle2.id {
-                let g = rules[&(particle1.color, particle2.color)];
-                let dx = particle1.x - particle2.x;
-                let dy = particle1.y - particle2.y;
-                if dx != 0.0 || dy != 0.0 {
-                    let distance = dx * dx + dy * dy;
-                    if distance < ITERATION_DISTANCE as f32 {
-                        let F = g / (distance as f32).sqrt();
-                        fx += F * dx as f32;
-                        fy += F * dy as f32;
-                    }
+            for other in particles {
+                if particle.id == other.id {
+                    continue;
+                }
+                let dx = particle.x - other.x;
+                let dy = particle.y - other.y;
+                let distance_squared = dx * dx + dy * dy;
+                if distance_squared > 0.0 && distance_squared < INTERACTION_DISTANCE_SQUARED {
+                    let strength = rules[&(particle.color, other.color)] / distance_squared.sqrt();
+                    fx += strength * dx;
+                    fy += strength * dy;
                 }
             }
-        }
-        let vmix = 1.0 - VELOCITY;
-        let mut vx = particle1.vx * vmix + fx * TIME_SCALE;
-        let mut vy = particle1.vy * vmix + fy * TIME_SCALE;
-        let mut x = particle1.x + particle1.vx;
-        let mut y = particle1.y + particle1.vy;
 
-        if x < 0.0 || x >= WIDTH as f32 {
-            vx *= -1.0;
-            x = if x < 0.0 { 0.0 } else { WIDTH as f32 - 1.0 }
-        }
+            let velocity_mix = 1.0 - VELOCITY;
+            let mut vx = particle.vx * velocity_mix + fx * TIME_SCALE;
+            let mut vy = particle.vy * velocity_mix + fy * TIME_SCALE;
+            let mut x = particle.x + particle.vx;
+            let mut y = particle.y + particle.vy;
 
-        if y < 0.0 || y >= HEIGHT as f32 {
-            vy *= -1.0;
-            y = if y < 0.0 { 0.0 } else { HEIGHT as f32 - 1.0 }
-        }
-        result.push(ParticleInfo {
-            id: particle1.id,
-            color: particle1.color,
-            x,
-            y,
-            vx,
-            vy,
-        });
-    }
-    result
+            if x < 0.0 || x >= WIDTH as f32 {
+                vx = -vx;
+                x = x.clamp(0.0, WIDTH as f32 - 1.0);
+            }
+            if y < 0.0 || y >= HEIGHT as f32 {
+                vy = -vy;
+                y = y.clamp(0.0, HEIGHT as f32 - 1.0);
+            }
+
+            ParticleInfo {
+                id: particle.id,
+                color: particle.color,
+                x,
+                y,
+                vx,
+                vy,
+            }
+        })
+        .collect()
 }
 
 fn generate_init_particles(
     count: u16,
     color_count: u16,
-    coordinates: Vec<(u16, u16)>,
+    width: u16,
+    height: u16,
 ) -> Vec<ParticleInfo> {
-    let count_per_color = count / color_count;
-    let mut j = 0;
-    let mut init_particles: Vec<ParticleInfo> = Vec::new();
-    let mut color = 1;
+    assert!(color_count > 0, "at least one color is required");
+    let area = usize::from(width) * usize::from(height);
+    assert!(usize::from(count) <= area, "not enough distinct positions");
 
-    let coordinates_sample: Vec<(u16, u16)> = coordinates
-        .choose_multiple(&mut rand::thread_rng(), count as usize)
-        .cloned()
-        .collect::<Vec<(u16, u16)>>();
-
-    for i in 0..count {
-        let temp_tuple = coordinates_sample[i as usize];
-        init_particles.push(ParticleInfo {
-            id: i,
-            color: color,
-            x: temp_tuple.0 as f32,
-            y: temp_tuple.1 as f32,
+    // Sample grid indices without allocating the entire grid.
+    let positions = index::sample(&mut rand::rng(), area, usize::from(count));
+    positions
+        .into_iter()
+        .enumerate()
+        .map(|(id, position)| ParticleInfo {
+            id: id as u16,
+            color: (id % usize::from(color_count)) as u16 + 1,
+            x: (position % usize::from(width)) as f32,
+            y: (position / usize::from(width)) as f32,
             vx: 0.0,
             vy: 0.0,
-        });
-
-        j += 1;
-        if j >= count_per_color {
-            color += 1;
-            j = 0;
-        }
-    }
-    init_particles
-}
-
-#[test]
-fn test_generate_init_particles() {
-    fn has_unique_elements<T>(iter: T) -> bool
-    where
-        T: IntoIterator,
-        T::Item: Eq + Hash,
-    {
-        let mut uniq = HashSet::new();
-        iter.into_iter().all(move |x| uniq.insert(x))
-    }
-
-    let X: Vec<u16> = (0..10).collect();
-    let Y: Vec<u16> = (0..10).collect();
-    let coordinates: Vec<(u16, u16)> = iproduct!(X, Y).collect();
-
-    let actual_particles = generate_init_particles(10, 2, coordinates);
-
-    assert_eq!(actual_particles.len(), 10);
-
-    let ids: Vec<u16> = actual_particles.iter().map(|p| p.id).collect();
-    let colors: Vec<u16> = actual_particles.iter().map(|p| p.color).collect();
-    let xys: Vec<(u16, u16)> = actual_particles
-        .iter()
-        .map(|p| (p.x as u16, p.y as u16))
-        .collect();
-    let vxs: Vec<f32> = actual_particles.iter().map(|p| p.vx).collect();
-    let vys: Vec<f32> = actual_particles.iter().map(|p| p.vy).collect();
-
-    assert!(has_unique_elements(ids));
-    assert!(has_unique_elements(xys));
-
-    assert!(vxs.into_iter().all(|b| b == 0.0));
-    assert!(vys.into_iter().all(|b| b == 0.0));
-
-    assert_eq!(
-        colors.iter().filter(|&c| *c == 1).count(),
-        colors.iter().filter(|&c| *c == 2).count()
-    );
+        })
+        .collect()
 }
 
 fn main() {
     with_2d_graphics(|| {
         let background_color = Color::Rgba(0.0, 0.0, 0.0, 1.0);
         let canvas = create_drawing_window("Particles");
-        let color_count: u16 = 4;
+        let colors = get_colors();
+        let mut particles = generate_init_particles(PARTICLE_COUNT, COLOR_COUNT, WIDTH, HEIGHT);
+        let rules = generate_random_rule(COLOR_COUNT, (-2.0, 2.0));
 
-        let X: Vec<u16> = (0..WIDTH).collect();
-        let Y: Vec<u16> = (0..HEIGHT).collect();
-        let coordinates: Vec<(u16, u16)> = iproduct!(X, Y).collect();
-
-        let mut particles = generate_init_particles(4400, color_count, coordinates);
-        let rules = generate_random_rule(color_count, (-2.0, 2.0));
-
-        for _ in 0.. {
+        loop {
             canvas.draw(|gc| {
                 gc.clear_canvas(background_color);
                 gc.canvas_height(HEIGHT as f32);
                 gc.center_region(0.0, 0.0, WIDTH as f32, HEIGHT as f32);
 
-                particles = apply_rules(&rules, particles.clone(), &particles);
+                particles = apply_rules(&rules, &particles);
                 for particle in &particles {
                     gc.new_path();
                     gc.circle(particle.x, particle.y, 1.5);
-
-                    let color = get_colors()[&particle.color];
+                    let color = colors[&particle.color];
                     gc.fill_color(Color::Rgba(color.0, color.1, color.2, 1.0));
                     gc.fill();
                     gc.stroke();
@@ -225,4 +140,98 @@ fn main() {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn particle(id: u16, color: u16, x: f32, y: f32) -> ParticleInfo {
+        ParticleInfo {
+            id,
+            color,
+            x,
+            y,
+            vx: 0.0,
+            vy: 0.0,
+        }
+    }
+
+    #[test]
+    fn random_rules_cover_every_ordered_color_pair_within_range() {
+        let rules = generate_random_rule(3, (-2.0, 2.0));
+        assert_eq!(rules.len(), 9);
+        for pair in iproduct!(1..=3, 1..=3) {
+            assert!((-2.0..2.0).contains(&rules[&pair]));
+        }
+    }
+
+    #[test]
+    fn initialization_uses_unique_positions_and_balanced_colors() {
+        let particles = generate_init_particles(10, 3, 5, 4);
+        let ids: HashSet<_> = particles.iter().map(|p| p.id).collect();
+        let positions: HashSet<_> = particles.iter().map(|p| (p.x as u16, p.y as u16)).collect();
+        assert_eq!(ids.len(), 10);
+        assert_eq!(positions.len(), 10);
+        assert!(particles
+            .iter()
+            .all(|p| p.x >= 0.0 && p.x < 5.0 && p.y >= 0.0 && p.y < 4.0));
+        assert!(particles.iter().all(|p| p.vx == 0.0 && p.vy == 0.0));
+        let counts: Vec<_> = (1..=3)
+            .map(|color| particles.iter().filter(|p| p.color == color).count())
+            .collect();
+        assert_eq!(counts, vec![4, 3, 3]);
+    }
+
+    #[test]
+    fn empty_initialization_accepts_an_empty_grid() {
+        assert!(generate_init_particles(0, 1, 0, 0).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "not enough distinct positions")]
+    fn initialization_rejects_an_overfull_grid() {
+        generate_init_particles(5, 1, 2, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one color")]
+    fn initialization_requires_a_color() {
+        generate_init_particles(1, 0, 2, 2);
+    }
+
+    #[test]
+    fn positive_and_negative_rules_repel_and_attract() {
+        let particles = vec![particle(0, 1, 10.0, 10.0), particle(1, 2, 20.0, 10.0)];
+        let rules = HashMap::from([((1, 2), 2.0), ((2, 1), -3.0)]);
+        let next = apply_rules(&rules, &particles);
+        assert_eq!(next[0].vx, -2.0);
+        assert_eq!(next[1].vx, -3.0);
+        assert_eq!(next[0].vy, 0.0);
+        assert_eq!(next[1].vy, 0.0);
+    }
+
+    #[test]
+    fn overlapping_and_distant_particles_do_not_interact() {
+        let particles = vec![
+            particle(0, 1, 0.0, 0.0),
+            particle(1, 1, 0.0, 0.0),
+            particle(2, 1, 100.0, 0.0),
+        ];
+        let rules = HashMap::from([((1, 1), 2.0)]);
+        let next = apply_rules(&rules, &particles);
+        assert!(next.iter().all(|p| p.vx == 0.0 && p.vy == 0.0));
+    }
+
+    #[test]
+    fn particles_bounce_at_both_boundaries() {
+        let mut p = particle(0, 1, 0.5, HEIGHT as f32 - 0.5);
+        p.vx = -2.0;
+        p.vy = 2.0;
+        let next = apply_rules(&HashMap::new(), &[p]);
+        assert_eq!(next[0].x, 0.0);
+        assert_eq!(next[0].y, HEIGHT as f32 - 1.0);
+        assert!(next[0].vx > 0.0 && next[0].vy < 0.0);
+    }
 }
